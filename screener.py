@@ -37,6 +37,75 @@ _MARKET_REGIME_TTL = 600.0
 _ORDER_HISTORY_CACHE: Dict[Any, Any] = {}
 _ORDER_HISTORY_TTL = 60.0
 
+# 백그라운드 즉시 종가 스크리닝 작업 상태 (Streamlit WebSocket 타임아웃 방지 및 실시간 진행률 표시)
+_SCREENING_JOB_LOCK = threading.Lock()
+_SCREENING_JOB_STATE: Dict[str, Any] = {
+    "running": False,
+    "job_id": "",
+    "started_at": 0.0,
+    "finished_at": 0.0,
+    "done": 0,
+    "total": 0,
+    "stage": "",
+    "result": None,
+    "error": None,
+}
+
+
+def get_closing_screening_job_state() -> Dict[str, Any]:
+    """현재 백그라운드 종가 스크리닝 작업 상태의 스냅샷 반환"""
+    with _SCREENING_JOB_LOCK:
+        return dict(_SCREENING_JOB_STATE)
+
+
+def start_background_closing_screening(screener_inst: "StockScreener") -> Dict[str, Any]:
+    """
+    즉시 종가 스크리닝을 백그라운드 데몬 스레드로 실행
+    - 이미 실행 중이면 중복 실행하지 않고 현재 상태 반환
+    """
+    with _SCREENING_JOB_LOCK:
+        if _SCREENING_JOB_STATE["running"]:
+            return dict(_SCREENING_JOB_STATE)
+        job_id = f"scr_{int(time.time() * 1000)}"
+        _SCREENING_JOB_STATE.update({
+            "running": True,
+            "job_id": job_id,
+            "started_at": time.time(),
+            "finished_at": 0.0,
+            "done": 0,
+            "total": 0,
+            "stage": "계좌 잔고 및 유니버스 준비 중...",
+            "result": None,
+            "error": None,
+        })
+
+    def _progress_cb(done: int, total: int, stage: str = "") -> None:
+        with _SCREENING_JOB_LOCK:
+            _SCREENING_JOB_STATE["done"] = int(done)
+            _SCREENING_JOB_STATE["total"] = int(total)
+            if stage:
+                _SCREENING_JOB_STATE["stage"] = stage
+
+    def _runner() -> None:
+        try:
+            res = screener_inst.run_closing_price_screening(progress_callback=_progress_cb)
+            with _SCREENING_JOB_LOCK:
+                _SCREENING_JOB_STATE["result"] = res
+                _SCREENING_JOB_STATE["stage"] = "완료"
+                _SCREENING_JOB_STATE["finished_at"] = time.time()
+                _SCREENING_JOB_STATE["running"] = False
+        except Exception as exc:
+            logging.getLogger("Screener").error(f"백그라운드 종가 스크리닝 실행 오류: {exc}")
+            with _SCREENING_JOB_LOCK:
+                _SCREENING_JOB_STATE["error"] = str(exc)
+                _SCREENING_JOB_STATE["stage"] = "오류 발생"
+                _SCREENING_JOB_STATE["finished_at"] = time.time()
+                _SCREENING_JOB_STATE["running"] = False
+
+    t = threading.Thread(target=_runner, name=f"ClosingScreening-{job_id}", daemon=True)
+    t.start()
+    return get_closing_screening_job_state()
+
 class StockScreener:
     def __init__(self, api_client: Optional[KISApiClient] = None, strategy_name: Optional[str] = None):
         self.logger = logging.getLogger("Screener")
@@ -565,9 +634,17 @@ class StockScreener:
     # =========================================================================
     # 스크리닝 및 주문 집행
     # =========================================================================
-    def run_closing_price_screening(self) -> Dict[str, Any]:
+    def run_closing_price_screening(self, progress_callback: Optional[Any] = None) -> Dict[str, Any]:
         """15:10 종가 매수 스크리닝 및 제안서 갱신"""
+        def _report(done: int, total: int, stage: str = "") -> None:
+            if progress_callback:
+                try:
+                    progress_callback(done, total, stage)
+                except Exception:
+                    pass
+
         self.logger.info("=== [15:10] 종가 매수 후보 발굴 및 스크리닝 시작 ===")
+        _report(0, 0, "계좌 잔고 및 유니버스 구성 중...")
         balance = self.api.get_account_balance()
         holdings = balance.get("holdings", [])
         held_codes = {h.get("code") for h in holdings if h.get("code")}
@@ -601,6 +678,8 @@ class StockScreener:
         # Step 3: 유니버스 전체 일봉/월봉 FDR 병렬 사전 적재 (KIS API Rate Limit 비소모)
         active_strats = getattr(self, "strategies", None) or get_active_strategies()
         need_monthly = any(s.name == "monthly_trend" for s in active_strats)
+        total_stocks = len(watchlist)
+        _report(0, total_stocks, f"FDR 일봉/월봉 병렬 사전 적재 중... (총 {total_stocks}종목)")
         if hasattr(self.api, "prefetch_fdr_charts"):
             try:
                 codes_to_prefetch = [s.get("code") for s in watchlist if s.get("code")]
@@ -618,10 +697,11 @@ class StockScreener:
 
         buy_proposals = []
         unqualified_candidates = []
-        for stock in watchlist:
+        for idx_s, stock in enumerate(watchlist, 1):
             code = stock.get("code")
             name = stock.get("name")
             market = stock.get("market", "KOSPI")
+            _report(idx_s, total_stocks, f"종목 분석 중: {name} ({code})")
             try:
                 res = self.evaluate_buy_signals(
                     code, name,
@@ -637,6 +717,8 @@ class StockScreener:
                         unqualified_candidates.append(res)
             except Exception as e:
                 self.logger.warning(f"[{name}({code})] 종가 스크리닝 중 예외: {e}")
+
+        _report(total_stocks, total_stocks, "보유 종목 매도 신호 점검 및 결과 저장 중...")
 
         buy_proposals.sort(key=lambda x: x["score"], reverse=True)
         for p in buy_proposals:

@@ -7,6 +7,7 @@ import streamlit as st
 from ui.flash import flash
 from telegram_notifier import notifier
 from ui.styles import render_interactive_stock_chart
+from screener import get_closing_screening_job_state, start_background_closing_screening
 import app_config as config
 
 def _render_buy_card(api, screener, item, idx, holding_codes, key_prefix="buy", is_last_recommended=False):
@@ -208,8 +209,73 @@ def _render_buy_card(api, screener, item, idx, holding_codes, key_prefix="buy", 
         st.divider()
 
 
+def _apply_screening_result_to_session(updated: dict) -> None:
+    """완료된 스크리닝 결과를 세션 제안서/현재가 캐시에 즉시 반영"""
+    now_ts = time.time()
+    st.session_state["cached_proposals_data"] = updated
+    st.session_state["last_proposals_fetch_ts"] = now_ts
+    price_cache = st.session_state.setdefault("_live_price_cache", {})
+    for p_item in (updated.get("buy_proposals", []) + updated.get("top_candidates", [])):
+        p_code = p_item.get("code")
+        p_price = float(p_item.get("current_price", 0) or 0)
+        if p_code and p_price > 0:
+            price_cache[p_code] = {
+                "ts": now_ts,
+                "price": p_price,
+                "change_rate": float(p_item.get("change_rate", 0.0) or 0.0),
+            }
+
+
+@st.fragment(run_every=3)
+def _render_screening_progress_fragment():
+    """백그라운드 종가 스크리닝 진행률 폴링 (3초 주기 — WebSocket 타임아웃 방지 및 완료 즉시 화면 갱신)"""
+    job = get_closing_screening_job_state()
+    if job.get("running"):
+        done = int(job.get("done", 0) or 0)
+        total = int(job.get("total", 0) or 0)
+        stage = job.get("stage", "종가 스크리닝 진행 중...")
+        elapsed = max(0, int(time.time() - float(job.get("started_at", 0.0) or time.time())))
+        mins, secs = divmod(elapsed, 60)
+        elapsed_str = f"{mins}분 {secs:02d}초" if mins > 0 else f"{secs}초"
+        ratio = min(1.0, done / total) if total > 0 else 0.05
+        pct_text = f"{done}/{total} ({ratio * 100:.0f}%)" if total > 0 else "준비 중"
+        st.info(f"⚡ **종가 스크리닝 백그라운드 실행 중** • {pct_text} • 경과 `{elapsed_str}`\n\n{stage}")
+        st.progress(ratio)
+        return
+
+    job_id = job.get("job_id", "")
+    if job_id and job_id != st.session_state.get("_applied_screening_job_id"):
+        st.session_state["_applied_screening_job_id"] = job_id
+        if job.get("error"):
+            flash(f"종가 스크리닝 오류: {job['error']}", icon="❌")
+        else:
+            res = job.get("result")
+            if isinstance(res, dict):
+                _apply_screening_result_to_session(res)
+            else:
+                st.session_state.pop("cached_proposals_data", None)
+                st.session_state.pop("last_proposals_fetch_ts", None)
+                st.session_state["force_refresh_proposals"] = True
+            flash("✅ 종가 스크리닝 완료!")
+        st.rerun(scope="app")
+
+
 def render_screener(api, screener, proposals, holding_codes):
     """2. 종가 매수 스크리닝 & 발주 페이지"""
+    job = get_closing_screening_job_state()
+    # 다른 페이지에 다녀온 사이 백그라운드 스크리닝이 완료된 경우 즉시 결과 반영
+    if (
+        not job.get("running")
+        and job.get("job_id")
+        and job.get("job_id") != st.session_state.get("_applied_screening_job_id")
+    ):
+        st.session_state["_applied_screening_job_id"] = job["job_id"]
+        if job.get("error"):
+            st.error(f"❌ 종가 스크리닝 오류: {job['error']}")
+        elif isinstance(job.get("result"), dict):
+            _apply_screening_result_to_session(job["result"])
+            proposals = job["result"]
+
     premarket_time = config.get_setting("premarket_time", "15:10")
     col_t1, col_t2 = st.columns([3.2, 1.3])
     with col_t1:
@@ -217,29 +283,14 @@ def render_screener(api, screener, proposals, holding_codes):
         st.caption(f"스크리닝 기준 시각: **{proposals.get('generated_at', '-')}** | 개별주식선물 파생수급 & 100점 만점 척도 적용 (60점 이상)")
     with col_t2:
         st.write("")
-        if st.button("🔄 즉시 종가 스크리닝 실행", key="btn_run_screener_page", type="primary", width="stretch"):
-            with st.spinner("유니버스 종목 분석 및 종가 매수 스크리닝 중..."):
-                updated = screener.run_closing_price_screening()
-                now_ts = time.time()
-                if isinstance(updated, dict):
-                    st.session_state["cached_proposals_data"] = updated
-                    st.session_state["last_proposals_fetch_ts"] = now_ts
-                    price_cache = st.session_state.setdefault("_live_price_cache", {})
-                    for p_item in (updated.get("buy_proposals", []) + updated.get("top_candidates", [])):
-                        p_code = p_item.get("code")
-                        p_price = float(p_item.get("current_price", 0) or 0)
-                        if p_code and p_price > 0:
-                            price_cache[p_code] = {
-                                "ts": now_ts,
-                                "price": p_price,
-                                "change_rate": float(p_item.get("change_rate", 0.0) or 0.0),
-                            }
-                else:
-                    st.session_state.pop("cached_proposals_data", None)
-                    st.session_state.pop("last_proposals_fetch_ts", None)
-                    st.session_state["force_refresh_proposals"] = True
-                flash("✅ 종가 스크리닝 완료!")
-                st.rerun()
+        is_running = bool(job.get("running"))
+        btn_label = "⏳ 종가 스크리닝 진행 중..." if is_running else "🔄 즉시 종가 스크리닝 실행"
+        if st.button(btn_label, key="btn_run_screener_page", type="primary", width="stretch", disabled=is_running):
+            start_background_closing_screening(screener)
+            st.rerun()
+
+    if job.get("running"):
+        _render_screening_progress_fragment()
 
     buy_list = proposals.get("buy_proposals", [])
     last_recommended = proposals.get("last_recommended_proposals", [])
