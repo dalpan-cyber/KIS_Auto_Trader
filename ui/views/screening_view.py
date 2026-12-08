@@ -193,7 +193,11 @@ def _render_buy_card(api, screener, item, idx, holding_codes, key_prefix="buy", 
                     else:
                         st.error(f"❌ 주문 실패: {res.get('msg1')}")
 
-        with st.expander(f"📈 {item['name']} ({item['code']}) 실시간 주가 차트 & 보조지표 분석", expanded=False):
+        if st.toggle(
+            f"📈 {item['name']} ({item['code']}) 실시간 주가 차트 & 보조지표 보기",
+            value=False,
+            key=f"show_chart_{key_prefix}_{idx}_{item['code']}"
+        ):
             render_interactive_stock_chart(
                 api_client=api,
                 screener_engine=screener,
@@ -215,10 +219,25 @@ def render_screener(api, screener, proposals, holding_codes):
         st.write("")
         if st.button("🔄 즉시 종가 스크리닝 실행", key="btn_run_screener_page", type="primary", width="stretch"):
             with st.spinner("유니버스 종목 분석 및 종가 매수 스크리닝 중..."):
-                screener.run_closing_price_screening()
-                st.session_state.pop("cached_proposals_data", None)
-                st.session_state.pop("last_proposals_fetch_ts", None)
-                st.session_state["force_refresh_proposals"] = True
+                updated = screener.run_closing_price_screening()
+                now_ts = time.time()
+                if isinstance(updated, dict):
+                    st.session_state["cached_proposals_data"] = updated
+                    st.session_state["last_proposals_fetch_ts"] = now_ts
+                    price_cache = st.session_state.setdefault("_live_price_cache", {})
+                    for p_item in (updated.get("buy_proposals", []) + updated.get("top_candidates", [])):
+                        p_code = p_item.get("code")
+                        p_price = float(p_item.get("current_price", 0) or 0)
+                        if p_code and p_price > 0:
+                            price_cache[p_code] = {
+                                "ts": now_ts,
+                                "price": p_price,
+                                "change_rate": float(p_item.get("change_rate", 0.0) or 0.0),
+                            }
+                else:
+                    st.session_state.pop("cached_proposals_data", None)
+                    st.session_state.pop("last_proposals_fetch_ts", None)
+                    st.session_state["force_refresh_proposals"] = True
                 flash("✅ 종가 스크리닝 완료!")
                 st.rerun()
 
@@ -280,8 +299,12 @@ def render_screener(api, screener, proposals, holding_codes):
                 with col_score:
                     st.metric("종합 점수", f"{item['score']}점")
 
-                # 주가 차트 지연 노출 (선택 시 로드)
-                with st.expander("📈 실시간 차트 & 지표 보기", expanded=False):
+                # 주가 차트 온디맨드 로딩 (토글 활성화 시에만 API 조회 및 렌더링)
+                if st.toggle(
+                    "📈 실시간 차트 & 지표 보기",
+                    value=False,
+                    key=f"show_cand_chart_{idx}_{item['code']}"
+                ):
                     render_interactive_stock_chart(
                         api_client=api,
                         screener_engine=screener,
