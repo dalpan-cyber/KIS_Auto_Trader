@@ -40,10 +40,12 @@ class KISApiClient:
     # 프로세스 내 토큰 발급 동시성 제어 및 공유 캐시 (다중 스레드/인스턴스 중복 발급으로 인한 1분 쿨타임 에러 방지)
     _token_lock = threading.Lock()
     _shared_tokens: Dict[Any, Dict[str, Any]] = {}
-    # 일봉 차트 데이터 당일 메모리/디스크 공유 캐시 (과거 일봉 중복 API 호출 제거)
+    # 일봉/월봉 차트 데이터 당일 메모리/디스크 공유 캐시 (과거 일봉·월봉 중복 API 호출 제거)
     _daily_chart_lock = threading.Lock()
     _daily_chart_cache: Dict[str, Dict[str, Any]] = {}
     _daily_chart_cache_date: str = ""
+    _monthly_chart_cache: Dict[str, Dict[str, Any]] = {}
+    _monthly_chart_cache_date: str = ""
 
     def __init__(
         self,
@@ -542,7 +544,7 @@ class KISApiClient:
         return None
 
     @classmethod
-    def _set_cached_daily_chart(cls, stock_code: str, candles: List[Dict[str, Any]], req_count: int, today_str: str) -> None:
+    def _set_cached_daily_chart(cls, stock_code: str, candles: List[Dict[str, Any]], req_count: int, today_str: str, persist: bool = True) -> None:
         if not candles:
             return
         cls._ensure_daily_cache_loaded(today_str)
@@ -552,11 +554,189 @@ class KISApiClient:
                 "updated_at": time.time(),
                 "candles": [dict(c) for c in candles]
             }
+            if persist:
+                cache_file = cls._get_daily_cache_file_path(today_str)
+                try:
+                    atomic_save_json(cache_file, cls._daily_chart_cache)
+                except Exception as e:
+                    logger.debug(f"일봉 디스크 캐시 저장 무시: {e}")
+
+    @classmethod
+    def _flush_daily_cache(cls, today_str: str) -> None:
+        """일봉 메모리 캐시를 디스크에 일괄 저장 (배치 프리페치 후 1회 호출)"""
+        with cls._daily_chart_lock:
+            if not cls._daily_chart_cache:
+                return
             cache_file = cls._get_daily_cache_file_path(today_str)
             try:
                 atomic_save_json(cache_file, cls._daily_chart_cache)
             except Exception as e:
-                logger.debug(f"일봉 디스크 캐시 저장 무시: {e}")
+                logger.debug(f"일봉 디스크 캐시 일괄 저장 무시: {e}")
+
+    @staticmethod
+    def _resample_daily_to_monthly(daily_candles: List[Dict[str, Any]], count: int = 20) -> List[Dict[str, Any]]:
+        """오름차순 일봉 리스트를 월봉(YYYYMM 기준) OHLCV 리스트로 리샘플링"""
+        if not daily_candles:
+            return []
+        buckets: Dict[str, Dict[str, Any]] = {}
+        order: List[str] = []
+        for c in daily_candles:
+            d = str(c.get("date", "") or "")
+            if len(d) < 6:
+                continue
+            ym = d[:6]
+            close_p = float(c.get("close", 0) or 0)
+            if close_p <= 0:
+                continue
+            open_p = float(c.get("open", close_p) or close_p)
+            high_p = float(c.get("high", close_p) or close_p)
+            low_p = float(c.get("low", close_p) or close_p)
+            vol = int(c.get("volume", 0) or 0)
+            if ym not in buckets:
+                order.append(ym)
+                buckets[ym] = {
+                    "date": d,
+                    "open": open_p,
+                    "high": high_p,
+                    "low": low_p,
+                    "close": close_p,
+                    "volume": max(0, vol),
+                    "change_rate": 0.0,
+                }
+            else:
+                b = buckets[ym]
+                b["date"] = d
+                b["high"] = max(b["high"], high_p)
+                b["low"] = min(b["low"], low_p)
+                b["close"] = close_p
+                b["volume"] += max(0, vol)
+
+        monthly = [buckets[ym] for ym in order]
+        for idx in range(1, len(monthly)):
+            prev_c = monthly[idx - 1]["close"]
+            if prev_c > 0:
+                monthly[idx]["change_rate"] = round(((monthly[idx]["close"] - prev_c) / prev_c) * 100.0, 2)
+        return monthly[-count:] if count > 0 else monthly
+
+    @classmethod
+    def _get_cached_monthly_chart(cls, stock_code: str, count: int, today_str: str) -> Optional[List[Dict[str, Any]]]:
+        with cls._daily_chart_lock:
+            if cls._monthly_chart_cache_date != today_str:
+                cls._monthly_chart_cache = {}
+                cls._monthly_chart_cache_date = today_str
+                return None
+            entry = cls._monthly_chart_cache.get(stock_code)
+            if not isinstance(entry, dict):
+                return None
+            candles = entry.get("candles")
+            req_count = int(entry.get("req_count", 0) or 0)
+            if isinstance(candles, list) and candles and (len(candles) >= count or req_count >= count):
+                return [dict(c) for c in candles[-count:]]
+        return None
+
+    @classmethod
+    def _set_cached_monthly_chart(cls, stock_code: str, candles: List[Dict[str, Any]], req_count: int, today_str: str) -> None:
+        if not candles:
+            return
+        with cls._daily_chart_lock:
+            if cls._monthly_chart_cache_date != today_str:
+                cls._monthly_chart_cache = {}
+                cls._monthly_chart_cache_date = today_str
+            cls._monthly_chart_cache[stock_code] = {
+                "req_count": max(req_count, len(candles)),
+                "updated_at": time.time(),
+                "candles": [dict(c) for c in candles],
+            }
+
+    def _fetch_fdr_monthly_and_daily(
+        self,
+        stock_code: str,
+        daily_count: int = 100,
+        monthly_count: int = 15,
+        today_str: Optional[str] = None,
+        persist_daily: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """FDR 1회 조회로 장기 일봉을 받아 월봉 리샘플링 + 최근 일봉 캐시까지 동시 적재"""
+        t_str = today_str or today().strftime("%Y%m%d")
+        req_days = max(monthly_count * 24, daily_count, 100)
+        raw_daily = self._fetch_fdr_daily_chart(stock_code, count=req_days)
+        if not raw_daily:
+            return []
+        self._set_cached_daily_chart(
+            stock_code,
+            raw_daily[-max(daily_count, 100):],
+            req_count=max(daily_count, 100),
+            today_str=t_str,
+            persist=persist_daily,
+        )
+        monthly = self._resample_daily_to_monthly(raw_daily, count=monthly_count)
+        if monthly:
+            self._set_cached_monthly_chart(stock_code, monthly, req_count=monthly_count, today_str=t_str)
+        return [dict(c) for c in monthly]
+
+    def prefetch_fdr_charts(
+        self,
+        stock_codes: List[str],
+        daily_count: int = 65,
+        monthly_count: int = 0,
+        max_workers: int = 12,
+    ) -> int:
+        """
+        유니버스 전체 종목의 과거 일봉(및 필요 시 월봉)을 FinanceDataReader로 병렬 사전 조회해 캐시에 적재
+        - KIS API Rate Limit을 소비하지 않고, 디스크 저장도 완료 시 1회만 수행
+        """
+        if not stock_codes:
+            return 0
+        today_str = today().strftime("%Y%m%d")
+        self._ensure_daily_cache_loaded(today_str)
+
+        targets: List[str] = []
+        seen = set()
+        for raw_code in stock_codes:
+            code = str(raw_code or "").strip()
+            if not code or code in seen or self.is_overseas_symbol(code):
+                continue
+            seen.add(code)
+            has_daily = self._get_cached_daily_chart(code, daily_count, today_str) is not None
+            has_monthly = (monthly_count <= 0) or (self._get_cached_monthly_chart(code, monthly_count, today_str) is not None)
+            if not has_daily or not has_monthly:
+                targets.append(code)
+
+        if not targets:
+            return 0
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _worker(code: str) -> bool:
+            try:
+                if monthly_count > 0:
+                    m = self._fetch_fdr_monthly_and_daily(
+                        code,
+                        daily_count=max(daily_count, 100),
+                        monthly_count=monthly_count,
+                        today_str=today_str,
+                        persist_daily=False,
+                    )
+                    return bool(m)
+                else:
+                    fetch_target = max(daily_count, 100)
+                    d = self._fetch_fdr_daily_chart(code, count=fetch_target)
+                    if d:
+                        self._set_cached_daily_chart(code, d, req_count=fetch_target, today_str=today_str, persist=False)
+                        return True
+            except Exception:
+                pass
+            return False
+
+        loaded = 0
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(targets))) as ex:
+            for ok in ex.map(_worker, targets):
+                if ok:
+                    loaded += 1
+
+        if loaded > 0:
+            self._flush_daily_cache(today_str)
+        return loaded
 
     def _fetch_fdr_daily_chart(self, stock_code: str, count: int = 100) -> List[Dict[str, Any]]:
         """
@@ -2582,9 +2762,27 @@ class KISApiClient:
         return None
 
 
-    def get_monthly_chart(self, stock_code: str, count: int = 20) -> List[Dict[str, Any]]:
-        """월별 차트/시세 데이터 조회 (OHLCV, FID_PERIOD_DIV_CODE='M')"""
-        end_date = today().strftime("%Y%m%d")
+    def get_monthly_chart(self, stock_code: str, count: int = 20, use_cache: bool = True) -> List[Dict[str, Any]]:
+        """
+        월별 차트/시세 데이터 조회 (OHLCV)
+        - 당일 메모리 캐시 -> FinanceDataReader 일봉 리샘플링 -> KIS API(FHKST03010100, FID_PERIOD_DIV_CODE='M') 순 하이브리드 조회
+        """
+        today_str = today().strftime("%Y%m%d")
+        if use_cache and not self.is_overseas_symbol(stock_code):
+            cached = self._get_cached_monthly_chart(stock_code, count, today_str)
+            if cached:
+                return cached
+            fdr_monthly = self._fetch_fdr_monthly_and_daily(
+                stock_code,
+                daily_count=100,
+                monthly_count=max(count, 15),
+                today_str=today_str,
+                persist_daily=True,
+            )
+            if fdr_monthly:
+                return [dict(c) for c in fdr_monthly[-count:]]
+
+        end_date = today_str
         # count 개월 이상의 충분한 기간 확보 (1개월당 약 35일 여유)
         start_date = (today() - datetime.timedelta(days=count * 35)).strftime("%Y%m%d")
 
@@ -2617,6 +2815,8 @@ class KISApiClient:
                 except (ValueError, TypeError):
                     continue
             results.reverse()
+            if results and use_cache:
+                self._set_cached_monthly_chart(stock_code, results, req_count=count, today_str=today_str)
             return results
         except Exception as e:
             self.logger.error(f"[{stock_code}] 월봉 차트 조회 에러: {e}")

@@ -294,30 +294,7 @@ class StockScreener:
         if config.CURRENT_SETTINGS.get("market_regime_filter_enabled", True):
             market_regime = self.get_market_regime(market=market)
 
-        futures_data = None
-        if config.CURRENT_SETTINGS.get("use_futures_filter", True):
-            try:
-                futures_data = self.api.get_stock_futures_price(code)
-            except Exception as e:
-                self.logger.warning(f"[{name}({code})] 주식선물 수급 조회 예외: {e}")
-
-        # Step 1: 당일 투자자별 매매동향 (외인/기관 순매수) 조회
-        investor_data = None
-        if config.CURRENT_SETTINGS.get("use_investor_filter", True):
-            try:
-                investor_data = self.api.get_investor_trend(code)
-            except Exception as e:
-                self.logger.warning(f"[{name}({code})] 투자자 매매동향 조회 예외: {e}")
-
-        # Step 3: 당일 실시간 체결강도 조회
-        volume_power = None
-        if config.CURRENT_SETTINGS.get("use_volume_power_gate", True):
-            try:
-                volume_power = self.api.get_execution_strength(code)
-            except Exception as e:
-                self.logger.warning(f"[{name}({code})] 당일 체결강도 조회 예외: {e}")
-
-        # Step 4: 월봉 전략(monthly_trend) 활성화 시 월봉 데이터 수집
+        # Step 1: 월봉 전략(monthly_trend) 활성화 시 월봉 데이터 수집 (FDR 당일 캐시 우선 -> KIS API 폴백)
         extra_data = {}
         active_strats = getattr(self, "strategies", None) or get_active_strategies()
         if any(s.name == "monthly_trend" for s in active_strats):
@@ -342,6 +319,59 @@ class StockScreener:
                     extra_data["monthly_df"] = pd.DataFrame(m_candles)
             except Exception as e:
                 self.logger.warning(f"[{name}({code})] 월봉 데이터 조회 예외: {e}")
+
+        # [2단계 필터링 - Stage 1] 일봉/월봉 기술적 지표만으로 1차 사전 평가
+        # 1차에서 이미 기술적 탈락(disqualify)했거나 기준점수 대비 현저히 낮은 종목은
+        # 선물·수급·체결강도 KIS API 3회 호출을 생략하여 스크리닝 속도를 대폭 단축
+        pre_res = self.evaluate_buy_signals_from_df(
+            df, code, name,
+            held_codes=held_codes,
+            market_regime=market_regime,
+            use_file_cooldown=use_file_cooldown,
+            futures_data=None,
+            return_raw_eval=True,
+            investor_data=None,
+            volume_power=None,
+            extra_data=extra_data
+        )
+
+        base_threshold = float(config.CURRENT_SETTINGS.get("buy_score_threshold", 60))
+        need_stage2 = bool(
+            pre_res is not None
+            and (
+                pre_res.get("is_recommended", False)
+                or (
+                    not pre_res.get("disqualify_reason")
+                    and float(pre_res.get("score", 0) or 0) >= max(0.0, base_threshold - 20.0)
+                )
+            )
+        )
+        if not need_stage2:
+            if return_raw_eval:
+                return pre_res
+            return None
+
+        # [2단계 필터링 - Stage 2] 1차 통과/근접 후보만 선물·수급·체결강도 KIS API 정밀 조회
+        futures_data = None
+        if config.CURRENT_SETTINGS.get("use_futures_filter", True):
+            try:
+                futures_data = self.api.get_stock_futures_price(code)
+            except Exception as e:
+                self.logger.warning(f"[{name}({code})] 주식선물 수급 조회 예외: {e}")
+
+        investor_data = None
+        if config.CURRENT_SETTINGS.get("use_investor_filter", True):
+            try:
+                investor_data = self.api.get_investor_trend(code)
+            except Exception as e:
+                self.logger.warning(f"[{name}({code})] 투자자 매매동향 조회 예외: {e}")
+
+        volume_power = None
+        if config.CURRENT_SETTINGS.get("use_volume_power_gate", True):
+            try:
+                volume_power = self.api.get_execution_strength(code)
+            except Exception as e:
+                self.logger.warning(f"[{name}({code})] 당일 체결강도 조회 예외: {e}")
 
         return self.evaluate_buy_signals_from_df(
             df, code, name,
@@ -567,6 +597,24 @@ class StockScreener:
                     self.logger.info(f"⚡ 당일 거래대금 상위 주도주 {added_count}개 종목 스크리닝 유니버스 동적 편입 (총 {len(watchlist)}종목)")
             except Exception as e:
                 self.logger.warning(f"동적 유니버스 확장 중 예외: {e}")
+
+        # Step 3: 유니버스 전체 일봉/월봉 FDR 병렬 사전 적재 (KIS API Rate Limit 비소모)
+        active_strats = getattr(self, "strategies", None) or get_active_strategies()
+        need_monthly = any(s.name == "monthly_trend" for s in active_strats)
+        if hasattr(self.api, "prefetch_fdr_charts"):
+            try:
+                codes_to_prefetch = [s.get("code") for s in watchlist if s.get("code")]
+                codes_to_prefetch.extend(["069500", "229200"])
+                prefetched = self.api.prefetch_fdr_charts(
+                    codes_to_prefetch,
+                    daily_count=65,
+                    monthly_count=15 if need_monthly else 0,
+                    max_workers=12
+                )
+                if prefetched > 0:
+                    self.logger.info(f"⚡ FDR 일봉/월봉 병렬 프리페치 완료: {prefetched}종목")
+            except Exception as e_pf:
+                self.logger.debug(f"FDR 병렬 프리페치 생략: {e_pf}")
 
         buy_proposals = []
         unqualified_candidates = []
