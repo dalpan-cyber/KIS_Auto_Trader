@@ -85,6 +85,8 @@ def realtime_detection_fragment():
         hm = int(now_str("%H%M"))
         if is_scheduler_active() and 905 <= hm <= 1505:
             st.session_state["last_check_time"] = StockScreener.load_proposals(force_sheet_sync=False).get("sell_checked_at", "-")
+            st.session_state.pop("cached_proposals_data", None)
+            st.session_state.pop("last_proposals_fetch_ts", None)
             st.rerun()
         with st.spinner("⚡ 5분 주기 고속 리스크 감시 중 (손익·트레일링스탑)..."):
             active_screener = st.session_state.get("screener")
@@ -232,7 +234,7 @@ if current_page in ["dashboard", "fujimoto_126", "screener", "stock_checker"]:
     balance_data = get_cached_account_balance(api, ttl_seconds=30.0, force=force_refresh)
     summary = balance_data.get("summary", {})
     holdings = balance_data.get("holdings", [])
-    proposals = get_cached_proposals(screener, ttl_seconds=15.0, force=force_refresh_proposals)
+    proposals = dict(get_cached_proposals(screener, ttl_seconds=15.0, force=force_refresh_proposals))
 
     holding_codes = {h.get("code") for h in holdings if isinstance(h, dict) and h.get("code")}
     if proposals.get("sell_proposals"):

@@ -360,6 +360,15 @@ class DomesticSheetManager(BaseSheetManager):
                 ["sell_proposals", self._dumps_sheet_cell_list(proposals_data.get("sell_proposals", []), "sell_proposals"), now_s]
             ]
 
+            row_count = getattr(ws, "row_count", None)
+            col_count = getattr(ws, "col_count", None)
+            if isinstance(row_count, int) and row_count < 6 and hasattr(ws, "resize"):
+                try:
+                    target_cols = max(col_count, 5) if isinstance(col_count, int) else 5
+                    ws.resize(rows=30, cols=target_cols)
+                except Exception as ex_resize:
+                    logger.debug(f"ProposalsState 워크시트 크기 조정 생략: {ex_resize}")
+
             ws.update(range_name="A1:C6", values=[self._PROPOSALS_STATE_HEADERS] + rows)
             if hasattr(ws, "batch_clear"):
                 try:
@@ -403,7 +412,8 @@ class DomesticSheetManager(BaseSheetManager):
                 except Exception as ex:
                     logger.debug(f"ProposalsState 필드 '{key}' 파싱 실패: {ex}")
 
-            self._set_cached_data("proposals_state", data, ttl=30.0)
+            if data:
+                self._set_cached_data("proposals_state", data, ttl=30.0)
             return data
         except Exception as e:
             if not self.handle_quota_error(e):

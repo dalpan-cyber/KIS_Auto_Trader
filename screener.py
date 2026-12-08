@@ -67,13 +67,13 @@ class StockScreener:
     ) -> Dict[str, Any]:
         return self.position_tracker.update_position_state(code, current_price, avg_buy_price, is_partial_take, strategy=strategy)
 
-    def _get_holding_strategy(self, code: str):
+    def _get_holding_strategy(self, code: str, proposals: Optional[Dict[str, Any]] = None):
         """보유 종목의 매수 진입 전략을 조회하여 해당 전략 인스턴스 반환"""
         strat_name = self.position_tracker.get_position_strategy(code)
         if not strat_name:
             try:
-                proposals = self.load_proposals()
-                for b in proposals.get("buy_proposals", []):
+                props = proposals if proposals is not None else self.load_proposals(force_sheet_sync=False)
+                for b in props.get("buy_proposals", []):
                     if b.get("code") == code:
                         strat_name = b.get("strategy_name", b.get("strategy"))
                         if strat_name:

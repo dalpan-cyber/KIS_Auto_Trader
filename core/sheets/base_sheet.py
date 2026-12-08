@@ -209,6 +209,8 @@ class BaseSheetManager:
 
         try:
             self.client = gspread.authorize(creds)
+            if hasattr(self.client, "set_timeout"):
+                self.client.set_timeout(10)
             # 1. sheet_key로 우선 접근
             if self.sheet_key:
                 try:

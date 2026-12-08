@@ -238,7 +238,7 @@ def render_overview_tab(api, screener, summary, holdings, proposals, holding_cod
             # positions_state에 없으면 proposals(추천 이력)에서 진입 전략 역추적
             if not pos_info and hasattr(screener, "_get_holding_strategy"):
                 try:
-                    strat_inst = screener._get_holding_strategy(code_6)
+                    strat_inst = screener._get_holding_strategy(code_6, proposals=proposals)
                     if strat_inst:
                         pos_info = {
                             "strategy": strat_inst.name,
@@ -533,6 +533,8 @@ def render_risk_tab(api, screener, holdings, proposals, realtime_detection_fragm
                 with st.spinner("리스크 신호 고속 분석 중..."):
                     updated = screener.check_sell_signals_now(fast_mode=True)
                     st.session_state["last_check_time"] = now_str()
+                    st.session_state.pop("cached_proposals_data", None)
+                    st.session_state.pop("last_proposals_fetch_ts", None)
                     flash(f"✅ 고속 체크 완료: {len(updated.get('sell_proposals', []))}건 감지")
                     st.rerun()
         with sub_c2:
@@ -540,6 +542,8 @@ def render_risk_tab(api, screener, holdings, proposals, realtime_detection_fragm
                 with st.spinner("보유 주식 기술적 지표 정밀 분석 중..."):
                     updated = screener.check_sell_signals_now(fast_mode=False)
                     st.session_state["last_check_time"] = now_str()
+                    st.session_state.pop("cached_proposals_data", None)
+                    st.session_state.pop("last_proposals_fetch_ts", None)
                     flash(f"✅ 정밀 매도 신호 재분석 완료: {len(updated.get('sell_proposals', []))}건 감지")
                     st.rerun()
 
@@ -643,11 +647,12 @@ def render_risk_tab(api, screener, holdings, proposals, realtime_detection_fragm
 
                                 # 매도 완료된 종목 제안서에서 즉시 제거 및 저장
                                 try:
-                                    current_props = screener.load_proposals()
+                                    current_props = screener.load_proposals(force_sheet_sync=False)
                                     current_props["sell_proposals"] = [
                                         s for s in current_props.get("sell_proposals", [])
                                         if s.get("code") != s_item["code"]
                                     ]
+                                    current_props["sell_checked_at"] = now_str()
                                     screener.save_proposals(current_props)
                                     st.session_state.pop("cached_proposals_data", None)
                                     st.session_state.pop("last_proposals_fetch_ts", None)
@@ -785,9 +790,9 @@ def render_performance_tab(api):
     end_str = end_date.strftime("%Y%m%d")
     cache_key = f"perf_res_{start_str}_{end_str}"
 
-    # 캐시된 결과 확인 (최초 진입 또는 기간 변경 시 자동 조회 1회 수행)
+    # 캐시된 결과 확인 (st.tabs 초기 로딩 지연을 막기 위해 버튼 클릭 시에만 API 조회)
     perf_data = st.session_state.get(cache_key)
-    if btn_search or perf_data is None:
+    if btn_search:
         with st.spinner("선택 기간 매매 이력 및 손익 정밀 분석 중 (KIS API 연동)..."):
             result = api.get_trade_history_with_profit(start_str, end_str)
             st.session_state[cache_key] = {
@@ -795,6 +800,15 @@ def render_performance_tab(api):
             }
             st.session_state["last_perf_cache_key"] = cache_key
             perf_data = st.session_state[cache_key]
+
+    if not perf_data:
+        last_key = st.session_state.get("last_perf_cache_key")
+        if last_key and isinstance(last_key, str) and last_key.strip():
+            perf_data = st.session_state.get(last_key)
+
+    if not perf_data:
+        st.info("💡 상단의 조회 기간을 설정하신 후 **[🔍 손익 분석 조회]** 버튼을 누르시면 기간별 매매 내역과 실현/미실현 손익을 정밀 계산하여 표시합니다.")
+        return
 
     # 실시간/캐시된 계좌 잔고로부터 현재 미실현 손익(평가손익) 계산
     balance_data = st.session_state.get("cached_balance_data") or api.get_account_balance()
@@ -1014,7 +1028,7 @@ def render_principles_tab(api, screener):
 
     # 3. ⏱️ 일일 5단계 운용 타임라인 상세
     with st.expander("⏱️ 일일 5단계 운용 사이클 타임라인 (Daily Operational Cycle)", expanded=True):
-        st.markdown("""
+        st.markdown(f"""
         <div style="display: flex; flex-direction: column; gap: 10px; font-size: 0.83rem;">
             <div style="display: flex; align-items: flex-start; gap: 12px; background: #0f172a; padding: 10px 14px; border-radius: 8px; border: 1px solid #1e293b;">
                 <div style="background: #ef4444; color: #ffffff; font-weight: 800; padding: 3px 8px; border-radius: 6px; font-size: 0.75rem; white-space: nowrap;">09:00</div>

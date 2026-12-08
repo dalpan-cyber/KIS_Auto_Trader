@@ -2670,10 +2670,12 @@ class KISApiClient:
             "INQR_DVSN_3": "00",
             "INQR_DVSN_1": "",
             "CTX_AREA_FK100": "",
-            "CTX_AREA_NK100": "",
-            "EXCG_ID_DVSN_CD": "ALL"
+            "CTX_AREA_NK100": ""
         }
+        if not self.is_mock:
+            params["EXCG_ID_DVSN_CD"] = "ALL"
         orders = []
+        seen_cursors = set()
         try:
             # 연속조회(tr_cont/CTX_AREA)로 전체 페이지 수집 (첫 페이지 이후 내역 누락 방지)
             for page in range(20):
@@ -2690,8 +2692,14 @@ class KISApiClient:
                 self._append_order_items(orders, data.get("output1", []))
                 if res.headers.get("tr_cont") not in ("F", "M"):
                     break
-                params["CTX_AREA_FK100"] = data.get("ctx_area_fk100", "")
-                params["CTX_AREA_NK100"] = data.get("ctx_area_nk100", "")
+                next_fk = str(data.get("ctx_area_fk100", "") or "").strip()
+                next_nk = str(data.get("ctx_area_nk100", "") or "").strip()
+                cursor = (next_fk, next_nk)
+                if (not next_fk and not next_nk) or cursor in seen_cursors:
+                    break
+                seen_cursors.add(cursor)
+                params["CTX_AREA_FK100"] = next_fk
+                params["CTX_AREA_NK100"] = next_nk
                 headers = dict(headers, tr_cont="N")
             return orders
         except Exception as e:
