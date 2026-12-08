@@ -921,32 +921,105 @@ class StockScreener:
             from google_sheet_manager import get_sheet_manager
             sheet_mgr = get_sheet_manager()
             if sheet_mgr.is_connected:
-                sheet_mgr.sync_proposals_state_to_sheet(data)
+                synced_state = sheet_mgr.sync_proposals_state_to_sheet(data)
+                if not synced_state and getattr(sheet_mgr, "enabled", True):
+                    self.logger.warning("Google Sheet ProposalsState 동기화 실패 (로컬 JSON만 저장됨)")
                 if append_history:
                     sheet_mgr.sync_proposals_to_sheet(data)
+            elif getattr(sheet_mgr, "enabled", True):
+                self.logger.warning("Google Sheet 미연결 상태로 ProposalsState 동기화를 건너뜁니다.")
         except Exception as e:
-            self.logger.debug(f"Google Sheet Proposals 동기화 생략: {e}")
+            self.logger.warning(f"Google Sheet Proposals 동기화 예외: {e}")
         return ok
 
     @staticmethod
-    def load_proposals(force_sheet_sync: bool = True) -> Dict[str, Any]:
+    def _parse_proposal_ts(ts_val: Any) -> Optional[datetime.datetime]:
+        """제안서 타임스탬프 문자열을 datetime으로 파싱"""
+        if not ts_val:
+            return None
+        s = str(ts_val).strip()
+        if not s or s == "-":
+            return None
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                return datetime.datetime.strptime(s, fmt)
+            except ValueError:
+                continue
+        try:
+            return datetime.datetime.fromisoformat(s)
+        except ValueError:
+            return None
+
+    @classmethod
+    def _should_apply_sheet_proposals(cls, local_data: Dict[str, Any], sheet_data: Dict[str, Any]) -> bool:
+        """시트 데이터가 로컬 데이터보다 최신이거나 로컬 데이터가 비어 있을 때만 반영"""
+        if not sheet_data:
+            return False
+        has_sheet_payload = (
+            sheet_data.get("buy_proposals") is not None
+            or sheet_data.get("last_recommended_proposals") is not None
+            or bool(sheet_data.get("generated_at") and sheet_data.get("generated_at") != "-")
+        )
+        if not has_sheet_payload:
+            return False
+
+        local_gen = cls._parse_proposal_ts(local_data.get("generated_at"))
+        sheet_gen = cls._parse_proposal_ts(sheet_data.get("generated_at"))
+
+        if sheet_gen is not None and local_gen is not None:
+            if sheet_gen > local_gen:
+                return True
+            if sheet_gen < local_gen:
+                return False
+            local_sell = cls._parse_proposal_ts(local_data.get("sell_checked_at"))
+            sheet_sell = cls._parse_proposal_ts(sheet_data.get("sell_checked_at"))
+            if sheet_sell is not None and local_sell is not None:
+                return sheet_sell >= local_sell
+            if sheet_sell is not None and local_sell is None:
+                return True
+            if sheet_sell is None and local_sell is not None:
+                return False
+            return True
+
+        if sheet_gen is not None and local_gen is None:
+            return True
+        if sheet_gen is None and local_gen is not None:
+            return False
+
+        local_has_items = bool(
+            local_data.get("buy_proposals")
+            or local_data.get("last_recommended_proposals")
+            or local_data.get("top_candidates")
+        )
+        return not local_has_items
+
+    @classmethod
+    def load_proposals(cls, force_sheet_sync: bool = True, bypass_sheet_cache: bool = False) -> Dict[str, Any]:
         """
         스크리닝 제안서 데이터 로드
-        (Google Sheet 연결 가능 시 최신 ProposalsState 워크시트를 최우선으로 반영)
+        (Google Sheet 연결 가능 시 최신 ProposalsState 워크시트를 타임스탬프 비교 후 반영)
         """
         data = safe_load_json(PROPOSALS_FILE, default={})
 
-        # 1. Google Sheet 우선 로딩 (Sheet-First): 연결되어 있고 데이터가 있으면 로컬 데이터보다 최우선 반영
+        # 1. Google Sheet 동기화: 시트가 로컬보다 최신일 때만 반영 (과거 시트 데이터로 최신 로컬 덮어쓰기 방지)
         if force_sheet_sync:
             try:
                 from google_sheet_manager import get_sheet_manager
                 sheet_mgr = get_sheet_manager()
                 if sheet_mgr.is_connected:
-                    sheet_data = sheet_mgr.read_proposals_state_from_sheet()
-                    if sheet_data and (sheet_data.get("buy_proposals") is not None or sheet_data.get("last_recommended_proposals") is not None or sheet_data.get("generated_at")):
+                    sheet_data = (
+                        sheet_mgr.read_proposals_state_from_sheet(bypass_cache=True)
+                        if bypass_sheet_cache
+                        else sheet_mgr.read_proposals_state_from_sheet()
+                    )
+                    if cls._should_apply_sheet_proposals(data, sheet_data):
                         data.update(sheet_data)
                         atomic_save_json(PROPOSALS_FILE, data)
                         logging.getLogger("Screener").debug("📊 Google Sheet로부터 최신 스크리닝 상태(ProposalsState) 동기화 완료")
+                    elif sheet_data:
+                        logging.getLogger("Screener").info(
+                            f"📊 로컬 제안서({data.get('generated_at', '-')})가 시트({sheet_data.get('generated_at', '-')})보다 최신이어서 로컬 데이터를 유지합니다."
+                        )
             except Exception as e:
                 logging.getLogger("Screener").debug(f"Google Sheet ProposalsState 동기화 생략: {e}")
 

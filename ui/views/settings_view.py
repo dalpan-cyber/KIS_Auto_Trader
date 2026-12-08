@@ -360,6 +360,7 @@ def render_settings():
                     sync_s = sheet_mgr.sync_settings_to_sheet(config.CURRENT_SETTINGS)
                     from screener import StockScreener
                     proposals = StockScreener.load_proposals()
+                    sheet_mgr.sync_proposals_state_to_sheet(proposals)
                     sync_p = sheet_mgr.sync_proposals_to_sheet(proposals)
                     from core.position_tracker import PositionTracker
                     pt = PositionTracker()

@@ -302,9 +302,44 @@ class DomesticSheetManager(BaseSheetManager):
                 logger.warning(f"Google Sheet Proposals 동기화 실패: {e}")
             return False
 
+    _PROPOSALS_STATE_HEADERS = ["키", "값JSON", "갱신일시"]
+    _CELL_MAX_CHARS = 48000
+
+    def _ensure_proposals_state_worksheet(self) -> Optional[Any]:
+        """ProposalsState 워크시트가 준비되어 있는지 확인 (미연결/지연 초기화 시 재시도)"""
+        if self.is_rate_limited():
+            return None
+        if not self.ensure_connected():
+            return None
+        if self.proposals_state_worksheet is None:
+            self.proposals_state_worksheet = self._get_or_create_worksheet(
+                "ProposalsState",
+                headers=self._PROPOSALS_STATE_HEADERS,
+                rows="30",
+                cols="5"
+            )
+        return self.proposals_state_worksheet
+
+    @classmethod
+    def _dumps_sheet_cell_list(cls, items: Any, field_name: str) -> str:
+        """Google Sheets 단일 셀 50,000자 제한을 넘지 않도록 리스트 JSON 직렬화"""
+        if not isinstance(items, list):
+            items = []
+        raw = json.dumps(items, ensure_ascii=False)
+        if len(raw) <= cls._CELL_MAX_CHARS:
+            return raw
+        trimmed = list(items)
+        while trimmed and len(json.dumps(trimmed, ensure_ascii=False)) > cls._CELL_MAX_CHARS:
+            trimmed.pop()
+        logger.warning(
+            f"Google Sheet '{field_name}' 크기가 셀 한도를 초과하여 {len(items)}건 중 {len(trimmed)}건만 동기화합니다."
+        )
+        return json.dumps(trimmed, ensure_ascii=False)
+
     def sync_proposals_state_to_sheet(self, proposals_data: Dict[str, Any]) -> bool:
         """마지막 스크리닝 결과(추천, 관망 후보 등)를 'ProposalsState' 워크시트에 최신화"""
-        if self.is_rate_limited() or not self.is_connected or not self.proposals_state_worksheet:
+        ws = self._ensure_proposals_state_worksheet()
+        if not ws:
             return False
 
         try:
@@ -319,22 +354,19 @@ class DomesticSheetManager(BaseSheetManager):
             }
             rows = [
                 ["metadata", json.dumps(meta, ensure_ascii=False), now_s],
-                ["buy_proposals", json.dumps(proposals_data.get("buy_proposals", []), ensure_ascii=False), now_s],
-                ["last_recommended_proposals", json.dumps(proposals_data.get("last_recommended_proposals", []), ensure_ascii=False), now_s],
-                ["top_candidates", json.dumps(proposals_data.get("top_candidates", []), ensure_ascii=False), now_s],
-                ["sell_proposals", json.dumps(proposals_data.get("sell_proposals", []), ensure_ascii=False), now_s]
+                ["buy_proposals", self._dumps_sheet_cell_list(proposals_data.get("buy_proposals", []), "buy_proposals"), now_s],
+                ["last_recommended_proposals", self._dumps_sheet_cell_list(proposals_data.get("last_recommended_proposals", []), "last_recommended_proposals"), now_s],
+                ["top_candidates", self._dumps_sheet_cell_list(proposals_data.get("top_candidates", []), "top_candidates"), now_s],
+                ["sell_proposals", self._dumps_sheet_cell_list(proposals_data.get("sell_proposals", []), "sell_proposals"), now_s]
             ]
 
-            # 기존 행 삭제 후 다시 기록
-            try:
-                all_records = self._get_all_records_with_retry(self.proposals_state_worksheet)
-                if all_records:
-                    self.proposals_state_worksheet.delete_rows(2, len(all_records) + 1)
-            except Exception as ex:
-                if self.handle_quota_error(ex):
-                    return False
+            ws.update(range_name="A1:C6", values=[self._PROPOSALS_STATE_HEADERS] + rows)
+            if hasattr(ws, "batch_clear"):
+                try:
+                    ws.batch_clear(["A7:C30"])
+                except Exception as ex_clear:
+                    logger.debug(f"ProposalsState 잔여 행 정리 생략: {ex_clear}")
 
-            self.proposals_state_worksheet.append_rows(rows)
             logger.info("📊 Google Sheet 'ProposalsState'에 스크리닝 상태 최신화 완료")
             self.invalidate_cache("proposals_state")
             return True
@@ -343,17 +375,19 @@ class DomesticSheetManager(BaseSheetManager):
                 logger.warning(f"Google Sheet ProposalsState 동기화 실패: {e}")
             return False
 
-    def read_proposals_state_from_sheet(self) -> Dict[str, Any]:
+    def read_proposals_state_from_sheet(self, bypass_cache: bool = False) -> Dict[str, Any]:
         """Google Sheet 'ProposalsState'에서 마지막 스크리닝 상태 복원 (30초 TTL 캐싱 및 일시 오류 시 캐시 폴백 적용)"""
-        cached = self._get_cached_data("proposals_state")
-        if cached is not None:
-            return cached
+        if not bypass_cache:
+            cached = self._get_cached_data("proposals_state")
+            if cached is not None:
+                return cached
 
-        if self.is_rate_limited() or not self.is_connected or not self.proposals_state_worksheet:
+        ws = self._ensure_proposals_state_worksheet()
+        if not ws:
             return self._cache_data.get("proposals_state", {})
 
         try:
-            records = self._get_all_records_with_retry(self.proposals_state_worksheet)
+            records = self._get_all_records_with_retry(ws)
             data: Dict[str, Any] = {}
             for rec in records:
                 key = str(rec.get("키", "")).strip()
@@ -732,10 +766,12 @@ GoogleSheetManager = DomesticSheetManager
 _sheet_manager_instance: Optional[DomesticSheetManager] = None
 
 def get_domestic_sheet_manager() -> DomesticSheetManager:
-    """DomesticSheetManager 싱글톤 인스턴스 반환"""
+    """DomesticSheetManager 싱글톤 인스턴스 반환 (미연결 시 쿨다운 경과 후 재연결 시도)"""
     global _sheet_manager_instance
     if _sheet_manager_instance is None:
         _sheet_manager_instance = DomesticSheetManager()
+    elif not _sheet_manager_instance.is_connected:
+        _sheet_manager_instance.ensure_connected()
     return _sheet_manager_instance
 
 def get_sheet_manager() -> DomesticSheetManager:

@@ -107,9 +107,23 @@ class BaseSheetManager:
         self.is_connected: bool = False
         self.service_account_email: str = ""
         self._worksheet_cache: Dict[str, Any] = {}
+        self._last_connect_attempt: float = 0.0
 
         if self.enabled and GSPREAD_AVAILABLE:
             self._connect()
+
+    def ensure_connected(self, retry_cooldown: float = 30.0) -> bool:
+        """미연결 상태일 때 쿨다운 경과 후 Google Sheets 재연결 시도"""
+        if not self.enabled or not GSPREAD_AVAILABLE:
+            return False
+        if self.is_connected and self.spreadsheet is not None:
+            return True
+        if self.is_rate_limited():
+            return False
+        now_ts = time.time()
+        if (now_ts - getattr(self, "_last_connect_attempt", 0.0)) < retry_cooldown:
+            return False
+        return self._connect()
 
     def _get_credentials(self) -> Optional[Any]:
         """다양한 소스(Streamlit Secrets, 환경변수, 로컬 파일)에서 GCP Credentials 자동 획득"""
@@ -182,6 +196,7 @@ class BaseSheetManager:
 
     def _connect(self) -> bool:
         """Google Sheets 클라이언트 인증 및 스프레드시트 오픈"""
+        self._last_connect_attempt = time.time()
         if self.is_rate_limited():
             return False
 

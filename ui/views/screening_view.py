@@ -216,6 +216,9 @@ def render_screener(api, screener, proposals, holding_codes):
         if st.button("🔄 즉시 종가 스크리닝 실행", key="btn_run_screener_page", type="primary", width="stretch"):
             with st.spinner("유니버스 종목 분석 및 종가 매수 스크리닝 중..."):
                 screener.run_closing_price_screening()
+                st.session_state.pop("cached_proposals_data", None)
+                st.session_state.pop("last_proposals_fetch_ts", None)
+                st.session_state["force_refresh_proposals"] = True
                 flash("✅ 종가 스크리닝 완료!")
                 st.rerun()
 

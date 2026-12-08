@@ -94,6 +94,8 @@ def realtime_detection_fragment():
             updated = active_screener.check_sell_signals_now(fast_mode=True)
 
             st.session_state["last_check_time"] = now_str("%H:%M:%S")
+            st.session_state.pop("cached_proposals_data", None)
+            st.session_state.pop("last_proposals_fetch_ts", None)
             flash(f"고속 감시 완료: {len(updated.get('sell_proposals', []))}건의 리스크 신호 감지", icon="⚡")
             st.rerun()
     else:
@@ -159,6 +161,7 @@ with st.sidebar:
     st.divider()
     if st.button("🔄 데이터 즉시 새로고침", key="sidebar_force_refresh", width="stretch", help="캐시를 무효화하고 한국투자증권 실시간 잔고 및 데이터를 즉시 다시 불러옵니다."):
         st.session_state["force_refresh_balance"] = True
+        st.session_state["force_refresh_proposals"] = True
         st.rerun()
     st.caption("KIS Auto Trading Engine • Unified Terminal v3.0")
 
@@ -214,7 +217,7 @@ def get_cached_proposals(screener_inst: StockScreener, ttl_seconds: float = 15.0
     if not force and cached_props and (now_ts - last_fetch < ttl_seconds):
         return cached_props
 
-    props = screener_inst.load_proposals()
+    props = screener_inst.load_proposals(bypass_sheet_cache=force)
     st.session_state["cached_proposals_data"] = props
     st.session_state["last_proposals_fetch_ts"] = now_ts
     return props
@@ -224,11 +227,12 @@ current_page = st.session_state["nav_page"]
 
 # dashboard, fujimoto_126, screener, stock_checker 페이지에서만 국내 잔고 및 제안서 로드
 force_refresh = st.session_state.pop("force_refresh_balance", False)
+force_refresh_proposals = st.session_state.pop("force_refresh_proposals", False) or force_refresh
 if current_page in ["dashboard", "fujimoto_126", "screener", "stock_checker"]:
     balance_data = get_cached_account_balance(api, ttl_seconds=30.0, force=force_refresh)
     summary = balance_data.get("summary", {})
     holdings = balance_data.get("holdings", [])
-    proposals = get_cached_proposals(screener, ttl_seconds=15.0, force=force_refresh)
+    proposals = get_cached_proposals(screener, ttl_seconds=15.0, force=force_refresh_proposals)
 
     holding_codes = {h.get("code") for h in holdings if isinstance(h, dict) and h.get("code")}
     if proposals.get("sell_proposals"):

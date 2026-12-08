@@ -649,6 +649,8 @@ def render_risk_tab(api, screener, holdings, proposals, realtime_detection_fragm
                                         if s.get("code") != s_item["code"]
                                     ]
                                     screener.save_proposals(current_props)
+                                    st.session_state.pop("cached_proposals_data", None)
+                                    st.session_state.pop("last_proposals_fetch_ts", None)
                                     if "sell_proposals" in proposals:
                                         proposals["sell_proposals"] = [
                                             s for s in proposals["sell_proposals"]
